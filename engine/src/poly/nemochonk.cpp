@@ -1037,8 +1037,9 @@ void Nemochonk::alloc_caches() {
                     cudaStream_t copy = nullptr;
                     try {
                         ck(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking), "nemochonk copy stream");
-                        gqa_copy_bounce_ = hmalloc(2 * stride, "nemochonk copy bounce");
-                        std::memset(gqa_copy_bounce_, 0, 2 * stride);
+                        constexpr size_t kCopyBatch = 4;
+                        gqa_copy_bounce_ = hmalloc(2 * kCopyBatch * stride, "nemochonk copy bounce");
+                        std::memset(gqa_copy_bounce_, 0, 2 * kCopyBatch * stride);
                         ck(cudaEventCreateWithFlags((cudaEvent_t*) &gqa_copy_ev_[0], cudaEventDisableTiming),
                            "nemochonk copy ev0");
                         ck(cudaEventCreateWithFlags((cudaEvent_t*) &gqa_copy_ev_[1], cudaEventDisableTiming),
@@ -2894,6 +2895,9 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         std::atomic<double> copy_elapsed{0.0};
         const double copy_t0 = route_stats ? nemo_now_ms() : 0.0;
         if (!copy_list.empty()) {
+            // Sort by expert index for sequential host/NVMe page locality.
+            std::sort(copy_list.begin(), copy_list.end(),
+                      [](const std::pair<int, int>& a, const std::pair<int, int>& b) { return a.second < b.second; });
             const int copy_dev = device_;
             copy_thr = std::thread([&, copy_dev]() {
                 cudaError_t err = cudaSetDevice(copy_dev);
@@ -2903,34 +2907,65 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 }
                 const cudaStream_t cst = cs(gqa_copy_st_);
                 const bool use_bounce = gqa_copy_bounce_ && gqa_copy_ev_[0] && gqa_copy_ev_[1];
-                for (size_t ci = 0; ci < copy_list.size(); ++ci) {
-                    const auto& cp = copy_list[ci];
-                    const int e = cp.second;
-                    const uint8_t* src_up = L.exp_gate + (size_t) e * L.gu_stride;
-                    const uint8_t* src_dn = L.exp_down + (size_t) e * L.d_bytes;
-                    uint8_t* dst = (uint8_t*) gqa_stage_ + (size_t) cp.first * gqa_slot_stride_;
-                    if (use_bounce) {
-                        const int buf = (int) (ci & 1u);
-                        if (ci >= 2) {
+                if (use_bounce) {
+                    constexpr size_t kCopyBatch = 4;
+                    int batch_idx = 0;
+                    for (size_t b0 = 0; b0 < copy_list.size(); b0 += kCopyBatch, ++batch_idx) {
+                        const int buf = batch_idx & 1;
+                        if (batch_idx >= 2) {
                             err = cudaEventSynchronize((cudaEvent_t) gqa_copy_ev_[buf]);
                             if (err != cudaSuccess) {
                                 copy_err = err;
                                 return;
                             }
                         }
-                        uint8_t* bdst = (uint8_t*) gqa_copy_bounce_ + (size_t) buf * gqa_slot_stride_;
-                        std::memcpy(bdst, src_up, L.gu_bytes);
-                        std::memcpy(bdst + L.gu2(), src_dn, L.d_bytes);
-                        err = cudaMemcpyAsync(dst, bdst, L.gu2() + L.d_bytes, cudaMemcpyHostToDevice, cst);
-                        if (err == cudaSuccess) err = cudaEventRecord((cudaEvent_t) gqa_copy_ev_[buf], cst);
-                    } else {
+                        const size_t cnt = std::min(kCopyBatch, copy_list.size() - b0);
+                        uint8_t* batch_base = (uint8_t*) gqa_copy_bounce_ + (size_t) buf * kCopyBatch * gqa_slot_stride_;
+                        auto copy_one = [&](size_t j) {
+                            const int e = copy_list[b0 + j].second;
+                            const uint8_t* src_up = L.exp_gate + (size_t) e * L.gu_stride;
+                            const uint8_t* src_dn = L.exp_down + (size_t) e * L.d_bytes;
+                            uint8_t* bdst = batch_base + j * gqa_slot_stride_;
+                            std::memcpy(bdst, src_up, L.gu_bytes);
+                            std::memcpy(bdst + L.gu2(), src_dn, L.d_bytes);
+                        };
+                        if (cnt > 1) {
+                            std::thread helpers[kCopyBatch - 1];
+                            for (size_t j = 1; j < cnt; ++j) helpers[j - 1] = std::thread(copy_one, j);
+                            copy_one(0);
+                            for (size_t j = 1; j < cnt; ++j) helpers[j - 1].join();
+                        } else {
+                            copy_one(0);
+                        }
+                        for (size_t j = 0; j < cnt; ++j) {
+                            uint8_t* dst = (uint8_t*) gqa_stage_ + (size_t) copy_list[b0 + j].first * gqa_slot_stride_;
+                            uint8_t* bdst = batch_base + j * gqa_slot_stride_;
+                            err = cudaMemcpyAsync(dst, bdst, L.gu2() + L.d_bytes, cudaMemcpyHostToDevice, cst);
+                            if (err != cudaSuccess) {
+                                copy_err = err;
+                                return;
+                            }
+                        }
+                        err = cudaEventRecord((cudaEvent_t) gqa_copy_ev_[buf], cst);
+                        if (err != cudaSuccess) {
+                            copy_err = err;
+                            return;
+                        }
+                    }
+                } else {
+                    for (size_t ci = 0; ci < copy_list.size(); ++ci) {
+                        const auto& cp = copy_list[ci];
+                        const int e = cp.second;
+                        const uint8_t* src_up = L.exp_gate + (size_t) e * L.gu_stride;
+                        const uint8_t* src_dn = L.exp_down + (size_t) e * L.d_bytes;
+                        uint8_t* dst = (uint8_t*) gqa_stage_ + (size_t) cp.first * gqa_slot_stride_;
                         err = cudaMemcpyAsync(dst, src_up, L.gu_bytes, cudaMemcpyHostToDevice, cst);
                         if (err == cudaSuccess)
                             err = cudaMemcpyAsync(dst + L.gu2(), src_dn, L.d_bytes, cudaMemcpyHostToDevice, cst);
-                    }
-                    if (err != cudaSuccess) {
-                        copy_err = err;
-                        return;
+                        if (err != cudaSuccess) {
+                            copy_err = err;
+                            return;
+                        }
                     }
                 }
                 copy_err = cudaStreamSynchronize(cst);
